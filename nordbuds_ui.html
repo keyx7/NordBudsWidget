@@ -177,6 +177,7 @@
         linear-gradient(160deg, var(--card-hi) 0%, var(--card) 100%) padding-box,
         linear-gradient(var(--ring), var(--ring)) border-box;
       transition: filter .2s, transform .2s;
+      animation: mini-in .16s cubic-bezier(.2,.7,.3,1);
     }
     #mini::after {                                    /* glassy top highlight */
       content: ""; position: absolute; inset: 0 0 55% 0; border-radius: 18px 18px 40% 40% / 18px 18px 30px 30px;
@@ -228,6 +229,17 @@
   dialog h3 { font: 600 15px "Segoe UI", sans-serif; margin-bottom: 8px; }
   dialog p { color: var(--muted); font-size: 12.5px; margin-bottom: 16px; }
   dialog .acts { display: flex; justify-content: flex-end; gap: 8px; }
+
+  /* The host window animates its own clip; the page itself stays perfectly still during the
+     flight, so Edge never has to reflow or repaint while the window moves. */
+  #veil {
+    position: fixed; inset: 0; z-index: 30; border-radius: 18px; pointer-events: none; opacity: 0;
+    background: linear-gradient(160deg, var(--card-hi) 0%, var(--card) 100%);
+    transition: opacity .18s cubic-bezier(.2,.7,.3,1);
+  }
+  #veil.cover { opacity: 1; transition: none; }
+  #veil.shade { opacity: 1; transition: opacity .16s ease; }
+  @keyframes mini-in { from { opacity: 0; transform: scale(.955); } }
 </style>
 </head>
 <body>
@@ -257,8 +269,8 @@
     <div class="mini-status" id="miniStatus">Connecting…</div>
     <div class="mini-bats">
       <span class="mb" data-k="left"><i>L</i><b>--</b></span>
-      <span class="mb" data-k="right"><i>R</i><b>--</b></span>
       <span class="mb" data-k="case"><i><svg><use href="#i-case"/></svg></i><b>--</b></span>
+      <span class="mb" data-k="right"><i>R</i><b>--</b></span>
     </div>
   </div>
 </div>
@@ -336,14 +348,20 @@
   <section class="card needs-conn">
     <h2>Settings</h2>
     <div class="row"><div class="txt"><div>Game mode</div><p>Low-latency audio for games and video</p></div><label class="switch"><input type="checkbox" data-f="game_mode"><i></i></label></div>
-    <div class="row"><div class="txt"><div>In-ear detection</div><p>Pause when you take an earbud out</p></div><label class="switch"><input type="checkbox" data-f="in_ear"><i></i></label></div>
+    <div class="row"><div class="txt"><div>In-ear detection</div><p>Pause when you take an earbud out — saved in the earbuds and shared with your phone</p></div><label class="switch"><input type="checkbox" data-f="in_ear"><i></i></label></div>
     <div class="row"><div class="txt"><div>Dual connection</div><p>Stay connected to two devices at once</p></div><label class="switch"><input type="checkbox" data-f="dual_connection"><i></i></label></div>
+  </section>
+
+  <section class="card">
+    <h2>This PC</h2>
+    <div class="row"><div class="txt"><div>In-ear detection on this PC</div><p>Windows only — pauses here when a bud comes out. Off keeps playback as it was; your phone keeps its own setting</p></div><label class="switch"><input type="checkbox" data-c="pause_on_remove"><i></i></label></div>
   </section>
 
   <footer id="footer">Nord Buds Widget</footer>
 </div>
 
 <div class="toast" id="toast"></div>
+<div id="veil"></div>
 
 <dialog id="findDlg">
   <h3>Take the earbuds out of your ears</h3>
@@ -512,6 +530,7 @@ function renderDevices(s) {
 
 function renderFeatures(s) {
   $$("input[data-f]").forEach(i => { if (!held("f_" + i.dataset.f) && s.features[i.dataset.f] !== undefined) i.checked = s.features[i.dataset.f]; });
+  $$("input[data-c]").forEach(i => { if (!held("c_" + i.dataset.c) && s[i.dataset.c] !== undefined) i.checked = !!s[i.dataset.c]; });
 }
 function renderFind(s) {
   if (held("find")) return;
@@ -563,6 +582,8 @@ $("#bass").addEventListener("input", e => {
 
 $$("input[data-f]").forEach(i => i.onchange = () => { keep("f_" + i.dataset.f, 2500); act({ type: "feature", name: i.dataset.f, on: i.checked }); });
 
+$$("input[data-c]").forEach(i => i.onchange = () => { keep("c_" + i.dataset.c, 2500); act({ type: "cfg", key: i.dataset.c, on: i.checked }); });
+
 $("#devices").addEventListener("click", e => {
   const btn = e.target.closest("button[data-op='pc-disconnect']"); if (!btn) return;
   $("#pcDlg").showModal();
@@ -591,6 +612,57 @@ addEventListener("resize", applyCorners);
 
 /* ---------- desktop widget: compact view, expand, drag ---------- */
 const win = op => api("/api/win", { op }).catch(() => {});
+
+/* Opening and closing: the host window moves its clip, never itself, so the swap between the
+   mini card and the full panel is the only thing the page has to hide. Opening holds the card's
+   skin while the panel takes over; closing turns the panel into the card's skin as it rolls up,
+   so the card is already standing there when the window lands. */
+const veil = $("#veil"), narrow = matchMedia("(max-width: 350px)");
+let veilTimer = 0, settleTimer = 0, awayCtl = null, leftEarly = false, openAt = 0;
+narrow.addEventListener("change", e => {
+  if (e.matches) {                                   // the window has landed on the compact layout
+    clearTimeout(settleTimer);
+    leftEarly = false;
+    veil.classList.remove("shade");                   // lift the skin: the card's contents come in
+    if (awayCtl) { awayCtl.abort(); awayCtl = null; }
+  } else if (leftEarly && Date.now() - openAt < 1200) {  // clicked away while the card was growing
+    leftEarly = false;
+    goCompact();
+  } else {                                           // opened by a shortcut: no old click-away
+    leftEarly = false;
+    watchAway();
+  }
+});
+/* A click outside never reaches this page. Instead we leave one request hanging on the service:
+   it answers the instant the widget is deactivated, and then we fold here -- the veil and the
+   live repaint it brings are what make closing look right. The guard in Python stays a fallback. */
+function watchAway() {
+  if (narrow.matches) return;                          // the card is closed: nothing to fold
+  if (awayCtl) { awayCtl.abort(); awayCtl = null; }
+  const ctl = new AbortController();
+  awayCtl = ctl;
+  const rearm = ms => { if (awayCtl === ctl) awayCtl = null; if (!narrow.matches) setTimeout(watchAway, ms); };
+  fetch("/api/view?hold=1", { headers: { "X-Token": TOKEN }, signal: ctl.signal })
+    .then(r => r.json())
+    .then(v => { if (v.fold) { if (awayCtl === ctl) awayCtl = null; goCompact(); } else rearm(300); })
+    .catch(() => rearm(800));
+}
+function openFull() {
+  clearTimeout(veilTimer); clearTimeout(settleTimer);
+  openAt = Date.now();
+  leftEarly = false;
+  veil.classList.remove("shade");
+  veil.classList.add("cover");                       // solid card while the page re-lays out
+  win("full");
+  veilTimer = setTimeout(() => veil.classList.remove("cover"), 120);   // lift it as the panel drops
+}
+function goCompact() {
+  clearTimeout(veilTimer); clearTimeout(settleTimer);
+  veil.classList.remove("cover");
+  veil.classList.add("shade");                       // the panel turns into the card skin
+  win("compact");
+  settleTimer = setTimeout(() => veil.classList.remove("shade"), 1600);   // safety net
+}
 function renderMini(s) {
   const low = s.connected && (isLow(s.battery.left) || isLow(s.battery.right));
   const st = s.pc_busy ? (s.pc_busy === "connect" ? "Connecting…" : "Disconnecting…") :
@@ -627,13 +699,21 @@ function dragOrClick(el, onClick) {
 const sendMetrics = () => api("/api/win", { op: "metrics", outer: outerHeight, inner: innerHeight, dpr: devicePixelRatio }).catch(() => {});
 addEventListener("resize", () => { clearTimeout(sendMetrics._t); sendMetrics._t = setTimeout(sendMetrics, 120); });
 sendMetrics();
-dragOrClick($("#mini"), () => win("full"));
+dragOrClick($("#mini"), openFull);
 dragOrClick($("#dragbar"), null);
-$("#collapse").onclick = () => win("compact");
-$("#closeBtn").onclick = () => { if (confirm("Close the Nord Buds widget? It starts again the next time you sign in, or from the desktop shortcut.")) win("close"); };
-addEventListener("keydown", e => { if (e.key === "Escape" && !document.querySelector("dialog[open]")) win("compact"); });
+$("#collapse").onclick = goCompact;
+$("#closeBtn").onclick = () => {
+  if (confirm("Close the desktop card? The widget keeps running in the taskbar; open the card again from its tray menu.")) win("close");
+};
+addEventListener("keydown", e => { if (e.key === "Escape" && !document.querySelector("dialog[open]")) goCompact(); });
+addEventListener("blur", () => {                     // clicked away: fold the way the button does
+  if (narrow.matches) {                              // still growing: fold when the layout lands
+    if (Date.now() - openAt < 600) leftEarly = true;
+  } else if (!(S && S.pinned)) goCompact();
+});
 addEventListener("keydown", e => { if (e.key === "F5" || (e.ctrlKey && e.key.toLowerCase() === "r")) { e.preventDefault(); act({ type: "refresh" }); } });
 addEventListener("contextmenu", e => e.preventDefault());
+if (!narrow.matches) watchAway();                    // e.g. the page reloaded while the panel was open
 setFill($("#bass"));
 poll();
 </script>

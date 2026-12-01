@@ -13,6 +13,8 @@ foreach ($dir in 'Desktop', 'Programs', 'Startup') {
     $p = Join-Path ([Environment]::GetFolderPath($dir)) 'Nord Buds Widget.lnk'
     if (Test-Path $p) { Remove-Item $p -Force; "removed $p" }
 }
+$toastKey = 'HKCU:\Software\Classes\AppUserModelId\NordBuds.Widget'
+if (Test-Path $toastKey) { Remove-Item $toastKey -Recurse -Force; "removed toast registration" }
 if (-not $KeepSettings) { Remove-Item (Join-Path $env:APPDATA 'NordBudsWidget') -Recurse -Force -ErrorAction SilentlyContinue; "removed settings" }
 
 # the app folder holds this script, so delete it after we exit
