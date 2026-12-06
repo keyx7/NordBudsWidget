@@ -64,6 +64,15 @@ foreach ($f in $files + 'uninstall.ps1') {
     $p = Join-Path $Source $f
     if (Test-Path $p) { Copy-Item $p $app -Force }
 }
+$assetsSrc = Join-Path $Source 'assets\nordbuds4pro'
+if (Test-Path $assetsSrc) {
+    $assetsDst = Join-Path $app 'assets\nordbuds4pro'
+    New-Item -ItemType Directory -Force $assetsDst | Out-Null
+    foreach ($af in 'detail-turntable.webp', 'connect-popup-night-alpha.webm') {
+        $ap = Join-Path $assetsSrc $af
+        if (Test-Path $ap) { Copy-Item $ap $assetsDst -Force }
+    }
+}
 # a fresh icon file name makes Explorer drop any cached (blank) icon for the shortcuts
 Get-ChildItem $app -Filter 'nordbuds_v*.ico' | Remove-Item -Force
 $icon = Join-Path $app ("nordbuds_v{0}.ico" -f (Get-Date -Format 'yyyyMMddHHmmss'))

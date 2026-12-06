@@ -12,7 +12,9 @@ in a Microsoft Edge "app" window. A left click on the tray icon opens a native q
 panel (Win32/GDI, EarTrumpet-style) right above the icon. Standard library only.
 Run:  pythonw nordbuds_widget.pyw
 """
+import collections
 import ctypes
+import collections
 import ctypes.wintypes as wt
 import json
 import os
@@ -229,7 +231,8 @@ def find_buds():
           "ForEach-Object { $_.InstanceId }")
     try:
         out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True,
-                             text=True, timeout=25, creationflags=0x08000000).stdout
+                             text=True, encoding="utf-8", errors="replace", timeout=25,
+                             creationflags=0x08000000).stdout
     except Exception:
         return None
     for line in out.splitlines():
@@ -291,8 +294,8 @@ def _send_toast(xml):
     cmd = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
     try:
         r = subprocess.run(["powershell", "-NoProfile", "-EncodedCommand", cmd],
-                           capture_output=True, text=True, timeout=25,
-                           creationflags=0x08000000)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=25, creationflags=0x08000000)
         if r.returncode != 0:
             log(f"toast failed: {(r.stderr or r.stdout).strip()[:300]}")
     except Exception as e:
@@ -349,33 +352,58 @@ def notify_find_warning():
 VK_MEDIA_PLAY_PAUSE = 0xB3
 KEYEVENTF_KEYUP, INPUT_KEYBOARD = 0x0002, 1
 
-# Resident media watcher: one PowerShell process that polls the media session every 0.4 s and
-# prints only the transitions. One-shot queries cost a process spawn each and are too coarse
-# to line up against the wear sensor events; this gives millisecond-accurate timestamps.
-_WATCH_PS = (
+# Resident media watcher/controller: one PowerShell process that polls the media session
+# every 150 ms, prints transitions, and accepts "pause" / "play" / "quit" commands on a
+# loopback UDP port via WinRT TryPauseAsync/TryPlayAsync (idempotent — never toggles the
+# wrong way). Auto-exits if the parent Python process disappears.
+_WATCH_PS_TMPL = (
     "[Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,"
     "Windows.Media.Control,ContentType=WindowsRuntime]|Out-Null;"
     "Add-Type -AssemblyName System.Runtime.WindowsRuntime;"
-    "$asTask=([System.WindowsRuntimeSystemExtensions].GetMethods()|"
+    "$asTaskGen=([System.WindowsRuntimeSystemExtensions].GetMethods()|"
     "?{$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1"
     " -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'})[0];"
-    "$t=$asTask.MakeGenericMethod([Windows.Media.Control"
+    "$t=$asTaskGen.MakeGenericMethod([Windows.Media.Control"
     ".GlobalSystemMediaTransportControlsSessionManager]).Invoke($null,@("
     "[Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()));"
     "$t.Wait(8000)|Out-Null;"
     "$mgr=$t.Result;"
+    "$asTaskBool=$asTaskGen.MakeGenericMethod([bool]);"
+    "$udp=New-Object System.Net.Sockets.UdpClient("
+    "(New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Loopback,0)));"
+    "$port=([System.Net.IPEndPoint]$udp.Client.LocalEndPoint).Port;"
+    "[Console]::Out.WriteLine('port='+$port);[Console]::Out.Flush();"
+    "$ep=New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Loopback,0);"
     "function Stat{"
     "$p=$false;$any=$false;"
     "foreach($x in $mgr.GetSessions()){$any=$true;"
     "if($x.GetPlaybackInfo().PlaybackStatus.ToString() -eq 'Playing'){$p=$true}};"
     "if(-not $any){return 'None'};if($p){return 'Playing'};return 'Paused'};"
-    "$prev='';"
+    "$prev='';$ticks=0;"
     "while($true){"
+    "while($udp.Available -gt 0){"
+    "$cmd=[Text.Encoding]::UTF8.GetString($udp.Receive([ref]$ep)).Trim();"
+    "if($cmd -eq 'quit'){$udp.Close();exit 0}"
+    "elseif($cmd -eq 'pause'){"
+    "foreach($x in $mgr.GetSessions()){"
+    "if($x.GetPlaybackInfo().PlaybackStatus.ToString() -eq 'Playing'){"
+    "$pt=$asTaskBool.Invoke($null,@($x.TryPauseAsync()));"
+    "if($pt){$pt.Wait(1000)|Out-Null}}}"
+    "}elseif($cmd -eq 'play'){"
+    "$cur=$mgr.GetCurrentSession();"
+    "if(-not $cur){foreach($x in $mgr.GetSessions()){"
+    "if($x.GetPlaybackInfo().PlaybackStatus.ToString() -eq 'Paused'){$cur=$x;break}}};"
+    "if($cur -and $cur.GetPlaybackInfo().PlaybackStatus.ToString() -ne 'Playing'){"
+    "$pt=$asTaskBool.Invoke($null,@($cur.TryPlayAsync()));"
+    "if($pt){$pt.Wait(1000)|Out-Null}}}"
+    "};"
     "$s=Stat;"
     "if($s -ne $prev){"
     "[Console]::Out.WriteLine(([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()).ToString()+' media='+$s);"
     "[Console]::Out.Flush();$prev=$s};"
-    "Start-Sleep -Milliseconds 400}"
+    "$ticks++;if($ticks -ge 30){$ticks=0;try{[void][System.Diagnostics.Process]::GetProcessById(__PPID__)}catch{break}};"
+    "Start-Sleep -Milliseconds 150};"
+    "$udp.Close()"
 )
 
 
@@ -443,7 +471,8 @@ def _media_playing_query():
     cmd = base64.b64encode(_MEDIA_PS.encode("utf-16-le")).decode("ascii")
     try:
         r = subprocess.run(["powershell", "-NoProfile", "-EncodedCommand", cmd],
-                           capture_output=True, text=True, timeout=14, creationflags=0x08000000)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=14, creationflags=0x08000000)
         if r.returncode == 0:
             return "playing=True" in (r.stdout or "")
         log(f"media query failed: {(r.stderr or r.stdout or '').strip()[:200]}")
@@ -458,61 +487,161 @@ _media_watcher = None
 
 class MediaWatcher(threading.Thread):
     """Keeps one PowerShell process alive that reports media play/pause transitions with
-    timestamps. Gives an instant, race-free answer to "was music playing just before this
-    wear event?" -- a one-shot query is several seconds late exactly when it matters."""
+    timestamps and accepts explicit pause/play commands over loopback UDP."""
 
     def __init__(self):
         super().__init__(daemon=True)
         self.proc = None
-        self.status = None                                  # True playing, False paused
+        self.port = None
+        self._udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.status = None                                  # True playing, False paused, None no sessions
         self.seen_at = 0.0
+        self.ready = False
+        self.history = collections.deque(maxlen=32)         # [(ts, status), ...]
+        self._lock = threading.Lock()
+        self._stop_evt = threading.Event()
 
     def run(self):
         import base64
-        cmd = base64.b64encode(_WATCH_PS.encode("utf-16-le")).decode("ascii")
+        ps = _WATCH_PS_TMPL.replace("__PPID__", str(os.getpid()))
+        cmd = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
+        while not self._stop_evt.is_set():
+            try:
+                proc = subprocess.Popen(
+                    ["powershell", "-NoProfile", "-EncodedCommand", cmd],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    text=True, encoding="utf-8", errors="replace", bufsize=1,
+                    creationflags=0x08000000)
+            except Exception as e:
+                log(f"media watcher: failed to start: {e}")
+                return
+            with self._lock:
+                self.proc = proc
+                self.port = None
+                self.ready = False
+            log("media watcher: started")
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                if line.startswith("port="):
+                    try:
+                        p = int(line.split("=", 1)[1])
+                        with self._lock:
+                            self.port = p
+                    except ValueError:
+                        pass
+                    continue
+                state = line.rsplit(" ", 1)[-1]
+                if state == "media=Playing":
+                    new_status = True
+                elif state == "media=Paused":
+                    new_status = False
+                elif state == "media=None":
+                    new_status = None
+                else:
+                    continue
+                now = time.time()
+                with self._lock:
+                    self.status = new_status
+                    self.seen_at = now
+                    self.ready = True
+                    self.history.append((now, new_status))
+                log(f"media watch: {line}")
+            log("media watcher: exited")
+            with self._lock:
+                if self.proc is proc:
+                    self.proc = None
+                    self.port = None
+                    self.ready = False
+            if self._stop_evt.is_set():
+                break
+            time.sleep(2.0)
+
+    def send_cmd(self, cmd):
+        """Send 'pause' or 'play' to the resident PowerShell SMTC controller."""
+        with self._lock:
+            port = self.port
+            proc = self.proc
+            if not port or not proc or proc.poll() is not None or not self.ready:
+                return False
         try:
-            self.proc = subprocess.Popen(
-                ["powershell", "-NoProfile", "-EncodedCommand", cmd],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                encoding="utf-8", errors="replace", bufsize=1, creationflags=0x08000000)
-        except Exception as e:
-            log(f"media watcher: failed to start: {e}")
-            return
-        log("media watcher: started")
-        for line in self.proc.stdout:
-            line = line.strip()
-            if not line:
-                continue
-            state = line.rsplit(" ", 1)[-1]
-            if state == "media=Playing":
-                self.status = True
-            elif state == "media=Paused":
-                self.status = False
-            elif state == "media=None":
-                self.status = None
-            self.seen_at = time.time()
-            log(f"media watch: {line}")
-        log("media watcher: exited")
+            self._udp.sendto(cmd.encode("ascii"), ("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+    def was_playing_before(self, window=1.2):
+        """Return the last known non-None media state strictly before `now - window`.
+        Ignores transient None states and recent transitions inside the window."""
+        now = time.time()
+        cutoff = now - window
+        with self._lock:
+            if not self.ready:
+                return None
+            for ts, st in reversed(self.history):
+                if st is None:
+                    continue
+                if ts <= cutoff:
+                    return st
+            # Every non-None entry happened inside the window (e.g. None -> Playing on a
+            # rogue firmware toggle); before the window nothing was playing.
+            return False
 
     def stop(self):
-        if self.proc and self.proc.poll() is None:
+        self._stop_evt.set()
+        with self._lock:
+            port = self.port
+            proc = self.proc
+        if port:
             try:
-                self.proc.terminate()
+                self._udp.sendto(b"quit", ("127.0.0.1", port))
+            except OSError:
+                pass
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
             except Exception:
                 pass
+        try:
+            self._udp.close()
+        except OSError:
+            pass
 
 
 def media_playing():
     """Is any media session playing on this PC right now? The resident watcher answers
     instantly; until it boots (or if PowerShell is missing) a cached one-shot query runs."""
     w = _media_watcher
-    if w is not None and w.status is not None and time.time() - w.seen_at < 5:
+    if w is not None and w.is_alive() and w.ready:
         return w.status
     if time.time() - _media_cache[0] < 1.0:
         return _media_cache[1]
     r = _media_playing_query()
     _media_cache[0], _media_cache[1] = time.time(), r
     return r
+
+
+def media_pause():
+    """Idempotently pause any playing Windows media session (never starts a paused one)."""
+    w = _media_watcher
+    if w is not None and w.send_cmd("pause"):
+        return True
+    if _media_playing_query() is True:
+        media_toggle()
+        return True
+    return False
+
+
+def media_play():
+    """Idempotently resume the current Windows media session (never pauses a playing one)."""
+    w = _media_watcher
+    if w is not None and w.send_cmd("play"):
+        return True
+    if _media_playing_query() is False:
+        media_toggle()
+        return True
+    return False
 
 
 # ============================================================================= link
@@ -570,6 +699,10 @@ class BudsLink(threading.Thread):
         self.conn_id = 0               # bumps on every connection: stale toast timers bail out
         self._pause_gen = 0            # bumps to invalidate pending media guards
         self._pause_before_out = None  # was music playing before the bud came out?
+        self._guard_lock = threading.Lock()
+        self._guard_target = None      # active guard's target state (True/False)
+        self._guard_until = 0.0        # active guard's deadline
+        self._guard_gen = 0            # bumps on every new guard or cancellation
 
     # ---------------------------------------------------------------- state helpers
     def snapshot(self):
@@ -648,48 +781,65 @@ class BudsLink(threading.Thread):
             came_in = [who for who, worn in changed.items() if worn and not wear.get(who, True)]
             wear.update(changed)
             enabled = self.state["pause_on_remove"]
+        now = time.time()
         if enabled:
             # PC in-ear detection is on: enforce the buds' wear state on this PC, including
-            # the firmware's habit of pressing play after a removal.
+            # the firmware's habit of pressing play after a removal or slight slip.
             if came_out:
-                # Remember whether the USER had music going, before the firmware's rogue toggle.
-                self._pause_before_out = self._was_playing_at_out()
+                with self._guard_lock:
+                    active_before = self._pause_before_out if self._guard_until > now else None
+                if active_before is None:
+                    self._pause_before_out = self._was_playing_at_out()
+                else:
+                    self._pause_before_out = active_before
             if came_in or all(wear.values()):
                 self._cancel_pause_checks()        # buds back in the ears: native playback wins
                 if came_in and self._pause_before_out is False:
-                    # Music was paused when the bud came out -- keep it silent through the
-                    # re-insertion too: the firmware likes to press play on any wear change.
-                    self._arm_pause_checks("in")
+                    # Music was paused when the bud came out -- keep it silent immediately
+                    # through re-insertion too: the firmware likes to press play on any wear change.
+                    self._arm_guard(False, duration=5.0)
+                else:
+                    self._cancel_guard()
                     self._pause_before_out = None
             elif came_out:
-                self._arm_pause_checks("out")      # every removal re-arms, replacing older checks
+                if self._pause_before_out is False:
+                    # Music was ALREADY paused before the bud slipped out: kill any rogue play
+                    # immediately (~150 ms) instead of waiting 2+ seconds.
+                    self._cancel_pause_checks()
+                    self._arm_guard(False, duration=5.0)
+                else:
+                    self._cancel_guard()
+                    self._arm_pause_checks("out")  # every removal re-arms, replacing older checks
         else:
             # PC in-ear detection is off: ignore the wear change on this PC. The firmware
             # still pauses/resumes on its own, so undo those changes and leave the user's
-            # state alone. Nothing is sent to the earbuds, so the phone keeps its own
-            # detection untouched.
+            # state alone. If a guard is already active (e.g. bud slipped out and back in
+            # within a second), keep its original pre-event target instead of latching a
+            # rogue play/pause!
             self._pause_before_out = None
-            if came_out:
-                self._arm_keep_checks(self._was_playing_at_out())
-            elif came_in:
-                self._arm_keep_checks(self._playing_now())
+            if came_out or came_in:
+                with self._guard_lock:
+                    target = self._guard_target if (self._guard_until > now and self._guard_target is not None) else None
+                if target is None:
+                    target = self._was_playing_at_out()
+                if target is not None:
+                    self._arm_guard(target, duration=5.0)
 
     def _playing_now(self):
-        """Latest media state known to the resident watcher. A steady "playing" keeps the
-        same status for hours, so freshness here means the watcher is alive, not recent."""
+        """Latest media state known to the resident watcher."""
         w = _media_watcher
-        if w is not None and w.status is not None and w.is_alive():
+        if w is not None and w.is_alive() and w.ready:
             return w.status
         return media_playing()
 
     def _was_playing_at_out(self):
-        """Was music playing just before the bud came out? A fresh transition to "playing"
-        within the last 1.5 s is most likely this very removal's rogue toggle, not the user."""
+        """Was music playing just before this wear event? Uses the MediaWatcher transition
+        history so a firmware toggle within the last 1.2 s (or a brief None) doesn't fool us."""
         w = _media_watcher
-        if w is not None and w.status is not None:
-            if w.status is True and time.time() - w.seen_at < 1.5:
-                return False
-            return w.status
+        if w is not None and w.is_alive() and w.ready:
+            st = w.was_playing_before(1.2)
+            if st is not None:
+                return st
         return media_playing()
 
     _wear_watch_busy = False
@@ -752,49 +902,63 @@ class BudsLink(threading.Thread):
         if (phase == "out" and worn_now) or (phase == "in" and not worn_now):
             return
         log("in-ear (this PC): the firmware restarted media - pausing")
-        media_toggle()
+        media_pause()
 
-    KEEP_WATCH_SECONDS = 3.5
+    KEEP_WATCH_SECONDS = 5.0
 
-    def _arm_keep_checks(self, target):
-        """PC in-ear detection is off: keep the media state the user had through a wear
-        event. The firmware still sends its pause/resume; undo those changes while it
-        settles, then leave a later manual play/pause alone."""
-        self._pause_gen += 1
-        gen = self._pause_gen
-        if target is None:
-            return
-        threading.Thread(target=self._keep_guard, args=(gen, target), daemon=True).start()
+    def _arm_guard(self, target, duration=None):
+        """Hold playback at `target` (False=Paused, True=Playing) for `duration` seconds
+        after a wear event, retrying idempotently until the firmware settles."""
+        if duration is None:
+            duration = self.KEEP_WATCH_SECONDS
+        with self._guard_lock:
+            self._guard_gen += 1
+            gen = self._guard_gen
+            self._guard_target = target
+            self._guard_until = time.time() + duration
+        threading.Thread(target=self._guard_loop, args=(gen, target, duration), daemon=True).start()
 
-    def _keep_guard(self, gen, target):
-        # A playing session is paused by the firmware right away; a paused session gets its
-        # rogue play after the media link re-registers. Correct each divergence until the
-        # firmware settles, but leave anything the user changes after that window alone.
+    def _cancel_guard(self):
+        with self._guard_lock:
+            self._guard_gen += 1
+            self._guard_target = None
+            self._guard_until = 0.0
+
+    def _guard_loop(self, gen, target, duration):
         started = time.time()
-        deadline = started + (2.5 if target else self.KEEP_WATCH_SECONDS)
-        correct_until = started + 2.5
-        armed = True
+        deadline = started + duration
+        last_cmd_at = 0.0
+        fallback_used = False
         while time.time() < deadline:
-            time.sleep(0.25)
-            if gen != self._pause_gen:
-                return                             # a newer wear event owns the situation
-            with self.state_lock:
-                if self.state["pause_on_remove"]:
-                    return                         # the switch is back on: hands off
+            with self._guard_lock:
+                if gen != self._guard_gen:
+                    return
             playing = self._playing_now()
             now = time.time()
-            if now > deadline:
-                return                             # a slow query must not act after the window
-            if playing is None:
-                continue
-            if playing == target:
-                armed = True                       # the correction took effect: watch a repeat
-                continue
-            if not armed or now > correct_until:
-                continue                           # already fixed this one, or too late (user)
-            log(f"in-ear off (this PC): restoring {'playing' if target else 'paused'}")
-            media_toggle()
-            armed = False
+            if now >= deadline:
+                break
+            if playing is not None and playing != target and now - last_cmd_at >= 0.45:
+                if target is False:
+                    log("in-ear guard: suppressing rogue playback -> pausing")
+                    if now - started > 1.2 and not fallback_used and last_cmd_at > 0:
+                        media_toggle()
+                        fallback_used = True
+                    else:
+                        media_pause()
+                else:
+                    log("in-ear guard: restoring playback -> playing")
+                    if now - started > 1.2 and not fallback_used and last_cmd_at > 0:
+                        media_toggle()
+                        fallback_used = True
+                    else:
+                        media_play()
+                last_cmd_at = now
+            time.sleep(0.15)
+        with self._guard_lock:
+            if gen == self._guard_gen:
+                self._guard_target = None
+                self._guard_until = 0.0
+                self._pause_before_out = None
 
     # ---------------------------------------------------------------- actions (from UI)
     def _drop_link(self):
@@ -874,6 +1038,7 @@ class BudsLink(threading.Thread):
             on = bool(a["on"])
             self.update(pause_on_remove=on)
             self._cancel_pause_checks()           # a pending guard belongs to the old mode
+            self._cancel_guard()
             self._pause_before_out = None
             cfg = load_cfg()
             cfg["pause_on_remove"] = on
@@ -1066,6 +1231,8 @@ class BudsLink(threading.Thread):
                 threading.Timer(0.8, lambda: self.send(C.GET_DEVICES)).start()
                 if cmd == 0x840B and p and p[0] != 0:
                     self._toast_locked("The earbuds couldn't switch to that device. Is its Bluetooth on and in range?")
+            elif cmd in (0x8100, 0x0500):
+                pass                                  # HELLO ACK / status ping
             elif cmd in ACK_NAMES:
                 if p and p[0] != 0:
                     self._toast_locked(f"{ACK_NAMES[cmd]}: the earbuds rejected the change (code {p[0]})")
@@ -1206,21 +1373,28 @@ class BudsLink(threading.Thread):
 
 # ============================================================================= settings
 
+_cfg_lock = threading.Lock()
+
+
 def load_cfg():
-    try:
-        with open(CFG_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
+    with _cfg_lock:
+        try:
+            with open(CFG_PATH, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
 
 
 def save_cfg(cfg):
-    try:
-        os.makedirs(APP_DIR, exist_ok=True)
-        with open(CFG_PATH, "w", encoding="utf-8") as f:
-            json.dump(cfg, f)
-    except Exception:
-        pass
+    with _cfg_lock:
+        try:
+            os.makedirs(APP_DIR, exist_ok=True)
+            tmp = CFG_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cfg, f)
+            os.replace(tmp, CFG_PATH)
+        except Exception:
+            pass
 
 
 # ============================================================================= desktop widget window (Win32)
@@ -2095,7 +2269,7 @@ class DesktopWidget:
 # standard message pump.
 
 FLYOUT_CLASS = "NordBudsWidgetFlyout"
-FLYOUT_W, FLYOUT_H = 340, 388                  # panel size in DIPs, scaled for the monitor's DPI
+FLYOUT_W, FLYOUT_H = 340, 438                  # panel size in DIPs, scaled for the monitor's DPI
 FLYOUT_RADIUS = 14                             # window clip radius, DIPs
 FLYOUT_MARGIN = 12                             # gap to the taskbar / screen edges
 FLYOUT_GRACE = 0.45                            # s: ignore the click that just closed the panel
@@ -2437,6 +2611,8 @@ class _TrayFlyout:
                 self.link.act({"type": "eq", "id": val})
             elif kind == "find":
                 self.link.act({"type": "find", "on": not st.get("finding")})
+            elif kind == "pause_on_remove":
+                self.link.act({"type": "cfg", "key": "pause_on_remove", "on": not st.get("pause_on_remove")})
             elif kind == "pc":
                 op = "disconnect" if st.get("pc_connected") else "connect"
                 self.link.act({"type": "pc", "op": op})
@@ -2647,6 +2823,14 @@ class _TrayFlyout:
                    _FG if conn else _FAINT, int(12 * s))
         self._switch(hdc, x0 + cw - int(14 * s) - int(38 * s), y + (rh - int(20 * s)) // 2,
                      int(38 * s), int(20 * s), bool(st.get("finding")))
+        y += rh + gap
+
+        # ---- PC-only in-ear detection switch (always available)
+        idx = hit("pause_on_remove", None, x0, y, cw, rh, True)
+        self._rrect(hdc, x0, y, cw, rh, int(10 * s), _CARD_HI if hovered(idx) else _CARD, _LINE)
+        self._text(hdc, x0 + int(14 * s), y, cw - int(74 * s), rh, "In-ear on this PC", _FG, int(12 * s))
+        self._switch(hdc, x0 + cw - int(14 * s) - int(38 * s), y + (rh - int(20 * s)) // 2,
+                     int(38 * s), int(20 * s), bool(st.get("pause_on_remove")))
         y += rh + gap
 
         # ---- PC connect / disconnect row
@@ -3052,6 +3236,31 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, f.read(), "image/x-icon" if name.endswith(".ico") else "image/png")
             except OSError:
                 return self._send(404, {"error": "no icon"})
+        if path.startswith("/assets/nordbuds4pro/"):
+            fname = path[len("/assets/nordbuds4pro/"):]
+            if not fname or "/" in fname or "\\" in fname or ".." in fname:
+                return self._send(403, {"error": "forbidden"})
+            ext = os.path.splitext(fname)[1].lower()
+            ctypes_map = {
+                ".webp": "image/webp", ".webm": "video/webm", ".mp4": "video/mp4",
+                ".png": "image/png", ".json": "application/json",
+            }
+            ctype = ctypes_map.get(ext)
+            if not ctype:
+                return self._send(404, {"error": "unsupported asset"})
+            fpath = os.path.join(HERE, "assets", "nordbuds4pro", fname)
+            try:
+                with open(fpath, "rb") as f:
+                    data = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except OSError:
+                self._send(404, {"error": "asset not found"})
+            return
         if path == "/api/ping":
             return self._send(200, {"ok": True})
         if path == "/api/view" and self._authorized():

@@ -64,7 +64,15 @@
   .sub { color: var(--muted); font-size: 12px; }
 
   /* hero / battery */
-  .hero { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; padding: 16px 10px 14px; }
+  .hero { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; padding: 12px 10px 14px; }
+  .hero-anim { grid-column: 1 / -1; position: relative; height: 196px; display: grid; place-items: center; margin-bottom: 2px; cursor: pointer;
+               background: radial-gradient(64% 72% at 50% 50%, rgba(255,255,255,.05), transparent 74%); border-radius: 14px; overflow: hidden; }
+  .hero-anim img, .hero-anim video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; transition: opacity .35s ease; }
+  .hero-anim .turntable { transform-origin: 50% 48%; transform: scale(1.38); }
+  .hero-anim .popup-vid { opacity: 0; transform-origin: 50% 26%; transform: translateY(24%) scale(1.85); }
+  .hero-anim.show-popup .popup-vid { opacity: 1; }
+  .hero-anim.show-popup .turntable { opacity: 0; }
+  .hero-anim-tag { position: absolute; bottom: 4px; left: 50%; transform: translateX(-50%); font-size: 10.5px; color: var(--faint); letter-spacing: .03em; pointer-events: none; white-space: nowrap; }
   .bat { display: grid; justify-items: center; gap: 6px; }
   .ring { position: relative; width: 74px; height: 74px; }
   .ring svg { width: 100%; height: 100%; transform: rotate(-90deg); }
@@ -290,6 +298,11 @@
   <div class="banner" id="banner"><svg><use href="#i-warn"/></svg><div class="grow"><div id="bannerText">Connecting to your earbuds…</div><button class="btn primary" id="pcConnect" style="display:none;margin-top:10px">Connect to this PC</button></div></div>
 
   <section class="card hero needs-conn" id="battery">
+    <div class="hero-anim" id="heroAnim" title="Click to replay connection animation">
+      <img class="turntable" id="heroTurntable" src="/assets/nordbuds4pro/detail-turntable.webp" alt="OnePlus Nord Buds 4 Pro" onerror="this.closest('#heroAnim').style.display='none'">
+      <video class="popup-vid" id="heroPopup" src="/assets/nordbuds4pro/connect-popup-night-alpha.webm" muted playsinline preload="auto"></video>
+      <span class="hero-anim-tag" id="heroTag"></span>
+    </div>
     <div class="bat" data-k="left"><div class="ring"><svg viewBox="0 0 80 80"><circle class="track" cx="40" cy="40" r="34" fill="none" stroke-width="6"/><circle class="val" cx="40" cy="40" r="34" fill="none" stroke-width="6" stroke-dasharray="213.6" stroke-dashoffset="213.6"/></svg><div class="glyph"><svg style="transform:scaleX(-1)"><use href="#i-bud"/></svg></div></div><b>--</b><span><svg class="bolt"><use href="#i-bolt"/></svg>Left</span></div>
     <div class="bat" data-k="case"><div class="ring"><svg viewBox="0 0 80 80"><circle class="track" cx="40" cy="40" r="34" fill="none" stroke-width="6"/><circle class="val" cx="40" cy="40" r="34" fill="none" stroke-width="6" stroke-dasharray="213.6" stroke-dashoffset="213.6"/></svg><div class="glyph"><svg><use href="#i-case"/></svg></div></div><b>--</b><span><svg class="bolt"><use href="#i-bolt"/></svg>Case</span></div>
     <div class="bat" data-k="right"><div class="ring"><svg viewBox="0 0 80 80"><circle class="track" cx="40" cy="40" r="34" fill="none" stroke-width="6"/><circle class="val" cx="40" cy="40" r="34" fill="none" stroke-width="6" stroke-dasharray="213.6" stroke-dashoffset="213.6"/></svg><div class="glyph"><svg><use href="#i-bud"/></svg></div></div><b>--</b><span><svg class="bolt"><use href="#i-bolt"/></svg>Right</span></div>
@@ -553,6 +566,7 @@ function lowBattery(s) {
 function render(s) {
   S = s; renderStatus(s); renderBattery(s); renderMini(s); lowBattery(s);
   applyCorners();
+  if (window._heroAnimState) window._heroAnimState(s);
   if (!held("mode")) renderMode(s.mode);
   renderEq(s); renderDevices(s); renderFeatures(s); renderFind(s);
   if (s.toast && s.toast_id !== lastToast) { if (lastToast) toast(s.toast); lastToast = s.toast_id; }
@@ -715,6 +729,51 @@ addEventListener("keydown", e => { if (e.key === "F5" || (e.ctrlKey && e.key.toL
 addEventListener("contextmenu", e => e.preventDefault());
 if (!narrow.matches) watchAway();                    // e.g. the page reloaded while the panel was open
 setFill($("#bass"));
+/* ---------- hero animation (Nord Buds 4 Pro assets) ---------- */
+(() => {
+  const box = $("#heroAnim"), vid = $("#heroPopup"), tag = $("#heroTag");
+  if (!box || !vid) return;
+  let wasConnected = null;
+
+  function playPopup() {
+    if (innerWidth <= 350 || document.hidden) return;
+    vid.currentTime = 0;
+    box.classList.add("show-popup");
+    vid.play().catch(() => box.classList.remove("show-popup"));
+  }
+
+  vid.addEventListener("ended", () => box.classList.remove("show-popup"));
+  vid.addEventListener("error", () => box.classList.remove("show-popup"));
+  box.addEventListener("click", () => {
+    if (box.classList.contains("show-popup")) {
+      vid.pause();
+      box.classList.remove("show-popup");
+    } else {
+      playPopup();
+    }
+  });
+
+  window._heroAnimState = s => {
+    const conn = !!s.connected;
+    if (wasConnected === false && conn) playPopup();
+    wasConnected = conn;
+    const bat = s.battery || {}, w = s.wear || {}, c = bat.case;
+    const caseOpen = !!(c && !c.stale);
+    const chg = (c && c.charging) || (bat.left && bat.left.charging) || (bat.right && bat.right.charging);
+    const parts = [];
+    if (conn) {
+      if (caseOpen) parts.push("Case open");
+      else if (w.left && w.right) parts.push("In ear");
+      else if (w.left) parts.push("Left in ear");
+      else if (w.right) parts.push("Right in ear");
+      else if (c && c.stale) parts.push("Case closed");
+      if (chg) parts.push("Charging");
+    }
+    tag.textContent = parts.join(" · ");
+  };
+  if (S) window._heroAnimState(S);
+})();
+
 poll();
 </script>
 </body>
